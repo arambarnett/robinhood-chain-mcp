@@ -17,3 +17,13 @@ Burner deployer (keystore at ~/.foundry/rhc-deployer.json, local only, never com
       --broadcast
 
 3. Put the tx hash in the site's receipts footer and the grant application.
+
+## DEPLOYED — testnet, 2026-07-10
+
+- Network: Robinhood Chain testnet (chain id 46630), faucet-funded
+- Contract: `0x09B7764F47C682225d641c7144Ec82BFF436C934` (source-verified on Blockscout)
+- Tx: `0xd937d344fef823a424ebeef03e55b5657660b58b7d830385825f69d3215b2a4f`
+- Onchain: https://explorer.testnet.chain.robinhood.com/address/0x09b7764f47c682225d641c7144ec82bff436c934
+- `cast call <contract> "MESSAGE()(string)"` returns the receipt line.
+
+Mainnet (4663): same runbook above, pending funding of the burner.

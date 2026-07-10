@@ -67,9 +67,12 @@ intelligence from the chain, execution on the brokerage:
 - **Heat board**: USDG 96/100 · Ethena USDe 90 · WETH 81 · Cash Cat (yes, a memecoin) 80
 - **Tracking error**: NVDA token +0 bps vs its onchain Chainlink feed — arbitrage-tight 9 days after launch
 - **The chain**: 762,748 addresses, 101ms blocks, average gas 0.11 gwei
-- **Coverage**: ~100 ERC-20s discovered live from Blockscout (official tokenized equities,
-  stables, majors, and the memecoin economy — a token named 🪶 has a third of all
-  addresses holding it), 42 Chainlink USD feeds mapped
+- **Coverage**: every ERC-20 on the chain resolves by contract address (RAS §7 —
+  permissionless, no allowlist), ~100 kept warm in the 60s cache, 42 Chainlink USD
+  feeds mapped — and the memecoin economy included: a token named 🪶 has a third of
+  all addresses holding it
+- **Onchain**: [`BuildReceipt.sol` deployed & source-verified on Robinhood Chain testnet](https://explorer.testnet.chain.robinhood.com/address/0x09b7764f47c682225d641c7144ec82bff436c934) —
+  `cast call 0x09B7764F47C682225d641c7144Ec82BFF436C934 "MESSAGE()(string)"` reads this repo's URL back from the chain
 
 ## How the score works
 
