@@ -89,6 +89,18 @@ multiplier). The spread between them is the token's tracking error. Wide premium
 demand outrunning mint capacity; wide discount = exits outrunning redemption. It's
 computed live, per query, from both sources.
 
+## Standard
+
+This server is the **reference read-plane implementation of the
+[RHC Agent Schema](https://github.com/arambarnett/rhc-agent-schema)** — an
+open MIT standard for MCP agent tooling on Robinhood Chain (common entity
+types, object shapes, read-vs-execute separation, freshness and neutrality
+rules). Per the standard's §7: indexing is permissionless — **any** token on
+the chain resolves by contract address, no allowlist, and every score's
+components are disclosed. Build a conforming server (launch tooling, DEX
+routing, portfolio analytics…) and it composes with this one in the same
+agent toolbelt automatically.
+
 ## Architecture
 
 Everything domain-specific lives behind one interface (`src/adapter.ts`) — the MCP

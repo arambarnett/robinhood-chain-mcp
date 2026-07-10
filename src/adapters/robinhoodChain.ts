@@ -215,6 +215,24 @@ export class RobinhoodChainAdapter implements GraphAdapter {
     return { tokens, byAddress, bySymbol, stats, fetchedAt: Date.now() };
   }
 
+  /**
+   * RAS §7 permissionless indexing: ANY token on the chain resolves by
+   * contract address, whether or not it's in the cached top-of-book universe.
+   * No allowlist, no special treatment for any issuer or launcher.
+   */
+  private async fetchTokenByAddress(addr: string): Promise<BsToken | null> {
+    return getJson<BsToken>(`${BLOCKSCOUT}/tokens/${addr}`)
+      .then((t) => (t && t.symbol ? t : null))
+      .catch(() => null);
+  }
+
+  /** RAS §2: ticker slug only when this token owns the ticker in the universe; otherwise the address. */
+  private slugOf(t: BsToken, u: Universe): string {
+    return u.bySymbol.get(t.symbol.toUpperCase()) === t
+      ? t.symbol.toLowerCase()
+      : t.address_hash.toLowerCase();
+  }
+
   private freshness(u: Universe): { asOf: string; staleSeconds: number } {
     return {
       asOf: new Date(u.fetchedAt).toISOString(),
@@ -248,7 +266,7 @@ export class RobinhoodChainAdapter implements GraphAdapter {
     const feed = FEEDS[t.symbol.toUpperCase()];
     if (feed) attributes.push({ key: 'chainlink_feed', value: feed, source: 'chainlink' });
     return {
-      slug: t.symbol.toLowerCase(),
+      slug: this.slugOf(t, u),
       displayName: t.name,
       entityType: 'token',
       category: cat,
@@ -292,7 +310,7 @@ export class RobinhoodChainAdapter implements GraphAdapter {
     const q = query.trim();
     if (/^(chain|robinhood|robinhood[- ]chain|4663)$/i.test(q)) return this.chainRecord(u);
     if (/^0x[0-9a-fA-F]{40}$/.test(q)) {
-      const token = u.byAddress.get(q.toLowerCase());
+      const token = u.byAddress.get(q.toLowerCase()) ?? (await this.fetchTokenByAddress(q));
       if (token) return this.tokenRecord(token, u);
       return this.walletRecord(q, u);
     }
@@ -300,6 +318,15 @@ export class RobinhoodChainAdapter implements GraphAdapter {
     if (sym) return this.tokenRecord(sym, u);
     const byName = u.tokens.find((t) => t.name.toLowerCase().includes(q.toLowerCase()));
     if (byName) return this.tokenRecord(byName, u);
+    // Beyond the cached universe: explorer full-text search (permissionless).
+    const found = await getJson<{ items: Array<{ type: string; address_hash?: string; address?: string }> }>(
+      `${BLOCKSCOUT}/search?q=${encodeURIComponent(q)}`,
+    ).catch(() => ({ items: [] }));
+    const hit = found.items.find((i) => i.type === 'token' && (i.address_hash ?? i.address));
+    if (hit) {
+      const t = await this.fetchTokenByAddress((hit.address_hash ?? hit.address)!);
+      if (t) return this.tokenRecord(t, u);
+    }
     throw new NotFoundError(
       `No token, wallet, or chain match for "${query}" on Robinhood Chain. Try a ticker (NVDA, TSLA), a token name, a 0x address, or "chain".`,
     );
@@ -342,30 +369,35 @@ export class RobinhoodChainAdapter implements GraphAdapter {
       return { entity: CHAIN_SLUG, nodes, edges };
     }
 
-    if (/^0x[0-9a-fA-F]{40}$/.test(slug)) {
+    const isAddr = /^0x[0-9a-fA-F]{40}$/.test(slug);
+    const t = u.bySymbol.get(slug.toUpperCase())
+      ?? (isAddr ? u.byAddress.get(slug.toLowerCase()) ?? (await this.fetchTokenByAddress(slug)) : undefined);
+
+    if (!t && isAddr) {
       const balances = await getJson<Array<{ token: BsToken; value: string }>>(
         `${BLOCKSCOUT}/addresses/${slug}/token-balances`,
       ).catch(() => []);
       for (const b of balances.slice(0, limit)) {
         if (!b.token?.symbol) continue;
-        nodes.push({ slug: b.token.symbol.toLowerCase(), displayName: b.token.name, entityType: 'token' });
-        edges.push({ source: slug.toLowerCase(), target: b.token.symbol.toLowerCase(), relationshipType: 'holds', note: `as of ${asOf}` });
+        const ts = this.slugOf(b.token, u);
+        nodes.push({ slug: ts, displayName: b.token.name, entityType: 'token' });
+        edges.push({ source: slug.toLowerCase(), target: ts, relationshipType: 'holds', note: `as of ${asOf}` });
       }
       return { entity: slug.toLowerCase(), nodes, edges };
     }
 
-    const t = u.bySymbol.get(slug.toUpperCase());
     if (!t) throw new NotFoundError(`Unknown entity "${slug}".`);
+    const tslug = this.slugOf(t, u);
     nodes.push({ slug: CHAIN_SLUG, displayName: 'Robinhood Chain', entityType: 'chain' });
-    edges.push({ source: t.symbol.toLowerCase(), target: CHAIN_SLUG, relationshipType: 'deployed_on' });
+    edges.push({ source: tslug, target: CHAIN_SLUG, relationshipType: 'deployed_on' });
     const feed = FEEDS[t.symbol.toUpperCase()];
     if (feed) {
       nodes.push({ slug: `feed:${t.symbol.toLowerCase()}`, displayName: `Chainlink ${t.symbol}/USD`, entityType: 'price_feed' });
-      edges.push({ source: t.symbol.toLowerCase(), target: `feed:${t.symbol.toLowerCase()}`, relationshipType: 'priced_by', confidence: 1, note: feed });
+      edges.push({ source: tslug, target: `feed:${t.symbol.toLowerCase()}`, relationshipType: 'priced_by', confidence: 1, note: feed });
     }
     if (categoryOf(t) === 'tokenized_equity') {
       nodes.push({ slug: `equity:${t.symbol.toLowerCase()}`, displayName: `${t.symbol} (underlying listed equity)`, entityType: 'equity' });
-      edges.push({ source: t.symbol.toLowerCase(), target: `equity:${t.symbol.toLowerCase()}`, relationshipType: 'tracks', note: 'total-return multiplier per Robinhood docs' });
+      edges.push({ source: tslug, target: `equity:${t.symbol.toLowerCase()}`, relationshipType: 'tracks', note: 'total-return multiplier per Robinhood docs' });
     }
     const holders = await getJson<{ items: Array<{ address: { hash: string }; value: string }> }>(
       `${BLOCKSCOUT}/tokens/${t.address_hash}/holders`,
@@ -373,9 +405,9 @@ export class RobinhoodChainAdapter implements GraphAdapter {
     for (const h of holders.items.slice(0, Math.max(0, limit - nodes.length))) {
       const a = h.address.hash;
       nodes.push({ slug: a.toLowerCase(), displayName: `Wallet ${a.slice(0, 6)}…${a.slice(-4)}`, entityType: 'wallet' });
-      edges.push({ source: t.symbol.toLowerCase(), target: a.toLowerCase(), relationshipType: 'held_by', note: `top holder as of ${asOf}` });
+      edges.push({ source: tslug, target: a.toLowerCase(), relationshipType: 'held_by', note: `top holder as of ${asOf}` });
     }
-    return { entity: t.symbol.toLowerCase(), nodes, edges };
+    return { entity: tslug, nodes, edges };
   }
 
   async relatedItems(slug: string, opts?: RelatedItemOptions): Promise<RelatedItem[]> {
@@ -453,7 +485,9 @@ export class RobinhoodChainAdapter implements GraphAdapter {
       };
     }
 
-    const t = u.bySymbol.get(slug.toUpperCase()) ?? u.byAddress.get(slug.toLowerCase());
+    const t = u.bySymbol.get(slug.toUpperCase())
+      ?? u.byAddress.get(slug.toLowerCase())
+      ?? (/^0x[0-9a-fA-F]{40}$/.test(slug) ? await this.fetchTokenByAddress(slug) : null);
     if (!t) throw new NotFoundError(`Unknown entity "${slug}". Signals cover tokens and "robinhood-chain".`);
     const h = this.heat(t);
     const label = h.value >= 70 ? 'hot' : h.value >= 40 ? 'active' : 'quiet';
