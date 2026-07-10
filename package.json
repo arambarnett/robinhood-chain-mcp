@@ -1,0 +1,51 @@
+{
+  "name": "robinhood-chain-mcp",
+  "version": "0.1.0",
+  "description": "MCP server for Robinhood Chain (4663) — tokens, wallets, Chainlink feeds, heat scores, and live tracking error for tokenized equities. Read-only, agent-queryable.",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "robinhood-chain-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/index.ts",
+    "dev:http": "MCP_TRANSPORT=http tsx src/index.ts",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "robinhood-chain",
+    "tokenized-equities",
+    "rwa",
+    "chainlink",
+    "arbitrum-orbit",
+    "knowledge-graph",
+    "barnett-labs"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/arambarnett/robinhood-chain-mcp.git"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.27.1",
+    "express": "^5.1.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

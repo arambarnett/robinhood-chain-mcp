@@ -1,0 +1,489 @@
+/**
+ * RobinhoodChainAdapter — live Robinhood Chain (chain id 4663) vertical,
+ * read-only, backed by two public surfaces:
+ *
+ *   - Blockscout REST (robinhoodchain.blockscout.com/api/v2): token universe,
+ *     holders, transfers, wallet balances, chain stats
+ *   - the chain RPC (rpc.mainnet.chain.robinhood.com): Chainlink
+ *     AggregatorV3 latestRoundData() for the official Stock Token feeds
+ *
+ * SHOWCASE ONLY: nothing here signs, sends, or touches positions, orders,
+ * wallets-as-credentials, or money. Public GETs and eth_call only.
+ *
+ * Freshness doctrine: every response carries `asOf` (when the data was
+ * fetched) and `staleSeconds` (age of the cache that served it). Universe
+ * cache TTL is 60s. Chainlink stock feeds run 24/5 — off market hours the
+ * feed age is reported honestly rather than hidden.
+ *
+ * The signal nobody else surfaces: tokenized equities trade onchain at a
+ * market price (Blockscout exchange rate) while Chainlink publishes the
+ * underlying share price × multiplier. The gap between them — `premium_bps`
+ * — is the token's tracking error, computed live per query.
+ *
+ * Mapping:
+ *   lookupEntity  → ticker/name/0x-address → token, wallet, or the chain
+ *   connections   → token ↔ chain/feed/top holders; wallet ↔ holdings
+ *   relatedItems  → "top" → heat board; token → category peers + its feed
+ *   signals       → heat 0-100 (volume, holders, transfers, market cap)
+ *                   + premium_bps vs the Chainlink feed, components spelled out
+ */
+import type {
+  ConnectionOptions,
+  EntityAttribute,
+  EntityRecord,
+  GraphAdapter,
+  GraphEdge,
+  GraphNode,
+  Neighborhood,
+  RelatedItem,
+  RelatedItemOptions,
+  SignalReport,
+} from '../adapter.js';
+import { NotFoundError } from '../adapter.js';
+
+const RPC = 'https://rpc.mainnet.chain.robinhood.com';
+const BLOCKSCOUT = 'https://robinhoodchain.blockscout.com/api/v2';
+const CHAIN_ID = 4663;
+const CACHE_TTL_MS = 60_000;
+const CHAIN_SLUG = 'robinhood-chain';
+
+/**
+ * Chainlink AggregatorV3 proxies on Robinhood Chain (USD feeds, 8 decimals).
+ * Source of truth: docs.chain.link price-feed addresses, network=robinhood
+ * (reference-data-directory feeds-robinhood-mainnet.json, pulled 2026-07-10).
+ * Stock feeds return underlying share price × corporate-action multiplier.
+ */
+const FEEDS: Record<string, string> = {
+  AAPL: '0x6B22A786bAa607d76728168703a39Ea9C99f2cD0',
+  AMD: '0x943A29E7ae51A4798823ca9eEd2ed533B2A22C72',
+  AMZN: '0xD5a1508ceD74c084eBf3cBe853e2C968fB2a651C',
+  ASML: '0xB4106147E8cce40b7d46124090d373A71b70f87D',
+  BABA: '0x62Cc8F9b5f56a33c9C8A60c8B92779f523c4E984',
+  CLSK: '0x810c12D3a554Bc47fd39597Fe3b3AAC4941F50eF',
+  COIN: '0xA3a468A452940B7D6b69991207B508c609a98Ef2',
+  CRCL: '0x6652eDf64bA3731C4F2D3ce821A0Fb1f1f6b482a',
+  CRWV: '0xe1b3aABCAFAd1c94708dc1367dcfF8Aa4407487C',
+  EWY: '0xEFdf54610B62A7753Ec30bDc380847c12D32e1D1',
+  GME: '0x27C71df6A64fB476468EdF256CF72c038baB5B67',
+  GOOGL: '0xF6f373a037c30F0e5010d854385cA89185AE638b',
+  INTC: '0x3f390C5C24628Ac7C489515402235FeAD71D1913',
+  IONQ: '0x22EfeC4919baf55F360E0EDee4AbEB26DE4971eb',
+  META: '0x7C38C00C30BEe9378381E7B6135d7283356D71b1',
+  MSFT: '0x45C3C877C15E6BA2EBB19eA114Ea508d14C1Af2E',
+  MSTR: '0x396118bdFB181e6240E74D243F266B061c0edc3D',
+  MU: '0x425EEFdCf05ed6526C3cE61Af99429A228a6d596',
+  NBIS: '0xE1D87B116Ba0fe898998f1D140339D1fA1E09705',
+  NVDA: '0x379EC4f7C378F34a1B47E4F3cbeBCbAC3E8E9F15',
+  ORCL: '0x0e6a64a2B58A6693a531E6c555f3A5d042eEA844',
+  PLTR: '0x820ABedFF239034956B7A9d2F0a331f9F075eB4c',
+  QQQ: '0x80901d846d5D7B030F26B480776EE3b29374C2ae',
+  RGTI: '0x2A045cF1C49c61c166C036d2f06FA2D2d984f765',
+  RKLB: '0x045477BF65Aef6f4F2386ad0164579e48381CC74',
+  SGOV: '0xa0DF4ee0fFf975306345875E3548Fcc519577A11',
+  SLV: '0x209b73908e92Ae021826eD79609845451Ecba2ce',
+  SNDK: '0xfb133Fa4B7b385802B693a293606682Df47109A3',
+  SPCX: '0xB265810950ba6c5C0Ff821c9963014a56fD8Bffb',
+  SPY: '0x319724394D3A0e3669269846abE664Cd621f9f6A',
+  TSLA: '0x4A1166a659A55625345e9515b32adECea5547C38',
+  TSM: '0x874cF94aa8eC88Fd9560094dD065f2fB3E41Fc2F',
+  USAR: '0xA994d3684e8400A6c8078226925779FdeE682DD9',
+  USO: '0x75a9c76Ef439e2C7c2E5a34Ab105EcFe3766431c',
+  ETH: '0x78F3556b67E17Df817D51Ef5a990cDaF09E8d3A9',
+  BTC: '0xa2c5184bF03d373Dc9dE4876eb4Bce595B460251',
+  WBTC: '0x62107b0d3adA75fc1697fD342d99eed947a3aA5E',
+  WEETH: '0xf882e1D50352aecB0Ac85378378918BCf40511e7',
+  WSTETH: '0x3F5040B50FB37934573B210fE54B53a6F1A792E8',
+  LINK: '0xe86e3422Aa9B5e8ee9f3E41a63975bC387A8bce9',
+  USDC: '0x9e6f4605992a899eE2999999F3Ec80C41F452546',
+  USDG: '0x61B7e5650328764B076A108EFF5fa7282a1B9aD2',
+  USDT: '0xbf3550B6fAe1671da7C238Af12e03Ac586BEf3B1',
+  USDE: '0xb9fB4e65744E4178894f7C61CF80E8a48A5f224a',
+  USDS: '0x2D88D75b625633dCcd65d9d53BfDD3Aea2d8e84f',
+};
+
+const STABLES = new Set(['USDC', 'USDG', 'USDT', 'USDE', 'USDS', 'EURC']);
+const MAJORS = new Set(['WETH', 'WBTC', 'WEETH', 'WSTETH', 'LBTC', 'LINK', 'ENA', 'VIRTUAL']);
+
+interface BsToken {
+  address_hash: string;
+  name: string;
+  symbol: string;
+  decimals?: string;
+  holders_count?: string;
+  exchange_rate?: string | null;
+  circulating_market_cap?: string | null;
+  volume_24h?: string | null;
+  total_supply?: string | null;
+  type: string;
+  reputation?: string;
+}
+
+interface Universe {
+  tokens: BsToken[];
+  byAddress: Map<string, BsToken>;
+  bySymbol: Map<string, BsToken>;
+  stats: Record<string, unknown>;
+  fetchedAt: number;
+}
+
+function categoryOf(t: BsToken): string {
+  if (/Robinhood Token/i.test(t.name)) return 'tokenized_equity';
+  if (STABLES.has(t.symbol.toUpperCase())) return 'stablecoin';
+  if (MAJORS.has(t.symbol.toUpperCase())) return 'crypto';
+  return 'community';
+}
+
+function num(v: string | number | null | undefined): number {
+  const n = typeof v === 'number' ? v : parseFloat(v ?? '');
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** Log-scaled 0..max score for a raw magnitude against a "hot" ceiling. */
+function logScore(value: number, hotAt: number, max: number): number {
+  if (value <= 0) return 0;
+  return Math.round(Math.min(1, Math.log10(1 + value) / Math.log10(1 + hotAt)) * max);
+}
+
+async function getJson<T>(url: string): Promise<T> {
+  const res = await fetch(url, { headers: { accept: 'application/json' } });
+  if (!res.ok) throw new Error(`${url} → ${res.status}`);
+  return (await res.json()) as T;
+}
+
+/** eth_call latestRoundData() on an AggregatorV3 proxy. Prices are positive; skip int256 sign handling. */
+async function readFeed(proxy: string): Promise<{ price: number; updatedAt: number } | null> {
+  try {
+    const res = await fetch(RPC, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'eth_call',
+        params: [{ to: proxy, data: '0xfeaf968c' }, 'latest'],
+      }),
+    });
+    const body = (await res.json()) as { result?: string };
+    if (!body.result || body.result.length < 2 + 64 * 5) return null;
+    const words = body.result.slice(2).match(/.{64}/g)!;
+    return { price: Number(BigInt('0x' + words[1])) / 1e8, updatedAt: Number(BigInt('0x' + words[3])) };
+  } catch {
+    return null;
+  }
+}
+
+export class RobinhoodChainAdapter implements GraphAdapter {
+  readonly name = 'robinhood-chain';
+  private universe: Universe | null = null;
+  private loading: Promise<Universe> | null = null;
+
+  private async getUniverse(): Promise<Universe> {
+    if (this.universe && Date.now() - this.universe.fetchedAt < CACHE_TTL_MS) {
+      return this.universe;
+    }
+    if (!this.loading) {
+      this.loading = this.fetchUniverse().finally(() => (this.loading = null));
+    }
+    this.universe = await this.loading;
+    return this.universe;
+  }
+
+  private async fetchUniverse(): Promise<Universe> {
+    const [page1, stats] = await Promise.all([
+      getJson<{ items: BsToken[]; next_page_params?: Record<string, unknown> }>(`${BLOCKSCOUT}/tokens`),
+      getJson<Record<string, unknown>>(`${BLOCKSCOUT}/stats`),
+    ]);
+    let tokens = page1.items;
+    if (page1.next_page_params) {
+      const qs = new URLSearchParams(
+        Object.entries(page1.next_page_params).map(([k, v]) => [k, String(v)]),
+      );
+      const page2 = await getJson<{ items: BsToken[] }>(`${BLOCKSCOUT}/tokens?${qs}`).catch(() => ({ items: [] as BsToken[] }));
+      tokens = tokens.concat(page2.items);
+    }
+    tokens = tokens.filter((t) => t.type === 'ERC-20' && t.symbol && t.reputation !== 'scam');
+    const byAddress = new Map(tokens.map((t) => [t.address_hash.toLowerCase(), t]));
+    const bySymbol = new Map<string, BsToken>();
+    for (const t of tokens) {
+      const key = t.symbol.toUpperCase();
+      // Official tokenized equities win symbol collisions with memecoins.
+      const prev = bySymbol.get(key);
+      if (!prev || (categoryOf(t) === 'tokenized_equity' && categoryOf(prev) !== 'tokenized_equity')) {
+        bySymbol.set(key, t);
+      }
+    }
+    return { tokens, byAddress, bySymbol, stats, fetchedAt: Date.now() };
+  }
+
+  private freshness(u: Universe): { asOf: string; staleSeconds: number } {
+    return {
+      asOf: new Date(u.fetchedAt).toISOString(),
+      staleSeconds: Math.round((Date.now() - u.fetchedAt) / 1000),
+    };
+  }
+
+  /** Heat 0-100: 24h volume (40) + holders (25) + market cap (20) + priced-by-Chainlink (15). */
+  private heat(t: BsToken): { value: number; components: Record<string, number> } {
+    const components = {
+      volume24h: logScore(num(t.volume_24h), 50_000_000, 40),
+      holders: logScore(num(t.holders_count), 50_000, 25),
+      marketCap: logScore(num(t.circulating_market_cap), 1_000_000_000, 20),
+      oracleBacked: FEEDS[t.symbol.toUpperCase()] ? 15 : 0,
+    };
+    return { value: Object.values(components).reduce((a, b) => a + b, 0), components };
+  }
+
+  private tokenRecord(t: BsToken, u: Universe): EntityRecord {
+    const cat = categoryOf(t);
+    const { asOf, staleSeconds } = this.freshness(u);
+    const attributes: EntityAttribute[] = [
+      { key: 'contract', value: t.address_hash, source: 'blockscout' },
+      { key: 'price_usd', value: String(num(t.exchange_rate)), source: 'blockscout', confidence: 0.9 },
+      { key: 'holders', value: String(num(t.holders_count)), source: 'blockscout' },
+      { key: 'volume_24h_usd', value: String(num(t.volume_24h)), source: 'blockscout' },
+      { key: 'market_cap_usd', value: String(num(t.circulating_market_cap)), source: 'blockscout' },
+      { key: 'as_of', value: asOf },
+      { key: 'stale_seconds', value: String(staleSeconds) },
+    ];
+    const feed = FEEDS[t.symbol.toUpperCase()];
+    if (feed) attributes.push({ key: 'chainlink_feed', value: feed, source: 'chainlink' });
+    return {
+      slug: t.symbol.toLowerCase(),
+      displayName: t.name,
+      entityType: 'token',
+      category: cat,
+      tags: [cat, `chain:${CHAIN_ID}`],
+      bio:
+        cat === 'tokenized_equity'
+          ? `Official Robinhood tokenized equity ${t.symbol} on Robinhood Chain. Onchain market price vs the Chainlink underlying feed gives live tracking error (see entity_signals premium_bps).`
+          : `${t.name} (${t.symbol}) — ${cat} token on Robinhood Chain.`,
+      attributes,
+      externalIds: { contract: t.address_hash, explorer: `https://robinhoodchain.blockscout.com/token/${t.address_hash}` },
+    };
+  }
+
+  private chainRecord(u: Universe): EntityRecord {
+    const s = u.stats;
+    const { asOf, staleSeconds } = this.freshness(u);
+    const gas = (s.gas_prices as Record<string, number> | undefined) ?? {};
+    return {
+      slug: CHAIN_SLUG,
+      displayName: 'Robinhood Chain',
+      entityType: 'chain',
+      category: 'l2',
+      tags: ['arbitrum-orbit', 'evm', `chain:${CHAIN_ID}`],
+      bio: 'Permissionless Ethereum L2 (Arbitrum stack, ETH gas) — mainnet since July 2026. Official tokenized equities with Chainlink feeds next to a fast-moving community token economy.',
+      attributes: [
+        { key: 'chain_id', value: String(CHAIN_ID) },
+        { key: 'total_addresses', value: String(s.total_addresses ?? '') , source: 'blockscout' },
+        { key: 'total_blocks', value: String(s.total_blocks ?? ''), source: 'blockscout' },
+        { key: 'avg_block_time_ms', value: String(s.average_block_time ?? ''), source: 'blockscout' },
+        { key: 'gas_gwei_average', value: String(gas.average ?? ''), source: 'blockscout' },
+        { key: 'tracked_tokens', value: String(u.tokens.length) },
+        { key: 'as_of', value: asOf },
+        { key: 'stale_seconds', value: String(staleSeconds) },
+      ],
+      externalIds: { rpc: RPC, explorer: 'https://robinhoodchain.blockscout.com' },
+    };
+  }
+
+  async lookupEntity(query: string): Promise<EntityRecord> {
+    const u = await this.getUniverse();
+    const q = query.trim();
+    if (/^(chain|robinhood|robinhood[- ]chain|4663)$/i.test(q)) return this.chainRecord(u);
+    if (/^0x[0-9a-fA-F]{40}$/.test(q)) {
+      const token = u.byAddress.get(q.toLowerCase());
+      if (token) return this.tokenRecord(token, u);
+      return this.walletRecord(q, u);
+    }
+    const sym = u.bySymbol.get(q.toUpperCase());
+    if (sym) return this.tokenRecord(sym, u);
+    const byName = u.tokens.find((t) => t.name.toLowerCase().includes(q.toLowerCase()));
+    if (byName) return this.tokenRecord(byName, u);
+    throw new NotFoundError(
+      `No token, wallet, or chain match for "${query}" on Robinhood Chain. Try a ticker (NVDA, TSLA), a token name, a 0x address, or "chain".`,
+    );
+  }
+
+  private async walletRecord(address: string, u: Universe): Promise<EntityRecord> {
+    const { asOf, staleSeconds } = this.freshness(u);
+    const info = await getJson<Record<string, unknown>>(`${BLOCKSCOUT}/addresses/${address}`).catch(() => null);
+    if (!info) throw new NotFoundError(`Address ${address} not found on Robinhood Chain.`);
+    return {
+      slug: address.toLowerCase(),
+      displayName: `Wallet ${address.slice(0, 6)}…${address.slice(-4)}`,
+      entityType: 'wallet',
+      category: info.is_contract ? 'contract' : 'eoa',
+      bio: `${info.is_contract ? 'Contract' : 'Externally owned account'} on Robinhood Chain.`,
+      attributes: [
+        { key: 'address', value: address },
+        { key: 'eth_balance_wei', value: String(info.coin_balance ?? '0'), source: 'blockscout' },
+        { key: 'transactions', value: String((info as { transactions_count?: string }).transactions_count ?? ''), source: 'blockscout' },
+        { key: 'as_of', value: asOf },
+        { key: 'stale_seconds', value: String(staleSeconds) },
+      ],
+      externalIds: { explorer: `https://robinhoodchain.blockscout.com/address/${address}` },
+    };
+  }
+
+  async connections(slug: string, opts?: ConnectionOptions): Promise<Neighborhood> {
+    const u = await this.getUniverse();
+    const limit = opts?.limit ?? 12;
+    const nodes: GraphNode[] = [];
+    const edges: GraphEdge[] = [];
+    const { asOf } = this.freshness(u);
+
+    if (slug === CHAIN_SLUG) {
+      const top = [...u.tokens].sort((a, b) => this.heat(b).value - this.heat(a).value).slice(0, limit);
+      for (const t of top) {
+        nodes.push({ slug: t.symbol.toLowerCase(), displayName: t.name, entityType: 'token' });
+        edges.push({ source: CHAIN_SLUG, target: t.symbol.toLowerCase(), relationshipType: 'hosts', note: `as of ${asOf}` });
+      }
+      return { entity: CHAIN_SLUG, nodes, edges };
+    }
+
+    if (/^0x[0-9a-fA-F]{40}$/.test(slug)) {
+      const balances = await getJson<Array<{ token: BsToken; value: string }>>(
+        `${BLOCKSCOUT}/addresses/${slug}/token-balances`,
+      ).catch(() => []);
+      for (const b of balances.slice(0, limit)) {
+        if (!b.token?.symbol) continue;
+        nodes.push({ slug: b.token.symbol.toLowerCase(), displayName: b.token.name, entityType: 'token' });
+        edges.push({ source: slug.toLowerCase(), target: b.token.symbol.toLowerCase(), relationshipType: 'holds', note: `as of ${asOf}` });
+      }
+      return { entity: slug.toLowerCase(), nodes, edges };
+    }
+
+    const t = u.bySymbol.get(slug.toUpperCase());
+    if (!t) throw new NotFoundError(`Unknown entity "${slug}".`);
+    nodes.push({ slug: CHAIN_SLUG, displayName: 'Robinhood Chain', entityType: 'chain' });
+    edges.push({ source: t.symbol.toLowerCase(), target: CHAIN_SLUG, relationshipType: 'deployed_on' });
+    const feed = FEEDS[t.symbol.toUpperCase()];
+    if (feed) {
+      nodes.push({ slug: `feed:${t.symbol.toLowerCase()}`, displayName: `Chainlink ${t.symbol}/USD`, entityType: 'price_feed' });
+      edges.push({ source: t.symbol.toLowerCase(), target: `feed:${t.symbol.toLowerCase()}`, relationshipType: 'priced_by', confidence: 1, note: feed });
+    }
+    if (categoryOf(t) === 'tokenized_equity') {
+      nodes.push({ slug: `equity:${t.symbol.toLowerCase()}`, displayName: `${t.symbol} (underlying listed equity)`, entityType: 'equity' });
+      edges.push({ source: t.symbol.toLowerCase(), target: `equity:${t.symbol.toLowerCase()}`, relationshipType: 'tracks', note: 'total-return multiplier per Robinhood docs' });
+    }
+    const holders = await getJson<{ items: Array<{ address: { hash: string }; value: string }> }>(
+      `${BLOCKSCOUT}/tokens/${t.address_hash}/holders`,
+    ).catch(() => ({ items: [] }));
+    for (const h of holders.items.slice(0, Math.max(0, limit - nodes.length))) {
+      const a = h.address.hash;
+      nodes.push({ slug: a.toLowerCase(), displayName: `Wallet ${a.slice(0, 6)}…${a.slice(-4)}`, entityType: 'wallet' });
+      edges.push({ source: t.symbol.toLowerCase(), target: a.toLowerCase(), relationshipType: 'held_by', note: `top holder as of ${asOf}` });
+    }
+    return { entity: t.symbol.toLowerCase(), nodes, edges };
+  }
+
+  async relatedItems(slug: string, opts?: RelatedItemOptions): Promise<RelatedItem[]> {
+    const u = await this.getUniverse();
+    const limit = opts?.limit ?? 10;
+    const { asOf, staleSeconds } = this.freshness(u);
+
+    if (slug === 'top' || slug === 'trending' || slug === CHAIN_SLUG) {
+      return [...u.tokens]
+        .map((t) => ({ t, h: this.heat(t) }))
+        .sort((a, b) => b.h.value - a.h.value)
+        .slice(0, limit)
+        .map(({ t, h }) => ({
+          id: t.symbol.toLowerCase(),
+          title: t.name,
+          kind: 'token',
+          venue: 'Robinhood Chain',
+          exposureType: categoryOf(t),
+          strength: h.value / 100,
+          reasons: [`heat ${h.value}/100`, `holders ${num(t.holders_count)}`, `24h vol $${Math.round(num(t.volume_24h)).toLocaleString('en-US')}`],
+          data: { priceUsd: num(t.exchange_rate), heat: h.value, components: h.components, asOf, staleSeconds },
+        }));
+    }
+
+    const t = u.bySymbol.get(slug.toUpperCase());
+    if (!t) throw new NotFoundError(`Unknown entity "${slug}".`);
+    const cat = categoryOf(t);
+    const items: RelatedItem[] = [];
+    const feed = FEEDS[t.symbol.toUpperCase()];
+    if (feed) {
+      items.push({
+        id: `feed:${t.symbol.toLowerCase()}`,
+        title: `Chainlink ${t.symbol}/USD feed`,
+        kind: 'price_feed',
+        venue: 'Chainlink on Robinhood Chain',
+        exposureType: 'priced_by',
+        strength: 1,
+        data: { proxy: feed, schedule: cat === 'tokenized_equity' ? '24/5' : '24/7', asOf, staleSeconds },
+      });
+    }
+    for (const peer of u.tokens.filter((p) => categoryOf(p) === cat && p.symbol !== t.symbol).slice(0, limit - items.length)) {
+      const h = this.heat(peer);
+      items.push({
+        id: peer.symbol.toLowerCase(),
+        title: peer.name,
+        kind: 'token',
+        venue: 'Robinhood Chain',
+        exposureType: `same_category:${cat}`,
+        strength: h.value / 100,
+        data: { priceUsd: num(peer.exchange_rate), heat: h.value, asOf, staleSeconds },
+      });
+    }
+    return items;
+  }
+
+  async signals(slug: string): Promise<SignalReport> {
+    const u = await this.getUniverse();
+    const { asOf, staleSeconds } = this.freshness(u);
+
+    if (slug === CHAIN_SLUG) {
+      const s = u.stats;
+      const gas = (s.gas_prices as Record<string, number> | undefined) ?? {};
+      const activity = logScore(num(s.total_addresses as string), 5_000_000, 60) + logScore(u.tokens.length, 500, 40);
+      return {
+        entity: CHAIN_SLUG,
+        score: { value: activity, label: activity >= 60 ? 'active' : 'early', asOf },
+        sentiment: {
+          total_addresses: num(s.total_addresses as string),
+          avg_block_time_ms: num(s.average_block_time as string),
+          gas_gwei_average: gas.average ?? 0,
+          tracked_tokens: u.tokens.length,
+          stale_seconds: staleSeconds,
+        },
+        events: [{ at: asOf, title: `Chain stats refreshed — ${num(s.total_addresses as string).toLocaleString('en-US')} addresses, ${u.tokens.length} tracked tokens`, impact: 0.3 }],
+      };
+    }
+
+    const t = u.bySymbol.get(slug.toUpperCase()) ?? u.byAddress.get(slug.toLowerCase());
+    if (!t) throw new NotFoundError(`Unknown entity "${slug}". Signals cover tokens and "robinhood-chain".`);
+    const h = this.heat(t);
+    const label = h.value >= 70 ? 'hot' : h.value >= 40 ? 'active' : 'quiet';
+    const sentiment: Record<string, number> = {
+      market_price_usd: num(t.exchange_rate),
+      volume_24h_usd: num(t.volume_24h),
+      holders: num(t.holders_count),
+      ...Object.fromEntries(Object.entries(h.components).map(([k, v]) => [`component_${k}`, v])),
+      stale_seconds: staleSeconds,
+    };
+    const events = [];
+    const feedAddr = FEEDS[t.symbol.toUpperCase()];
+    if (feedAddr) {
+      const feed = await readFeed(feedAddr);
+      if (feed) {
+        const market = num(t.exchange_rate);
+        sentiment.feed_price_usd = feed.price;
+        sentiment.feed_age_seconds = Math.max(0, Math.round(Date.now() / 1000 - feed.updatedAt));
+        if (market > 0 && feed.price > 0) {
+          sentiment.premium_bps = Math.round(((market - feed.price) / feed.price) * 10_000);
+        }
+        events.push({
+          at: new Date(feed.updatedAt * 1000).toISOString(),
+          title: `Chainlink ${t.symbol}/USD updated onchain: $${feed.price}${sentiment.premium_bps !== undefined ? ` — token trades ${sentiment.premium_bps >= 0 ? '+' : ''}${sentiment.premium_bps} bps vs feed` : ''}`,
+          impact: Math.min(1, Math.abs(sentiment.premium_bps ?? 0) / 100),
+        });
+      }
+    }
+    const counters = await getJson<{ transfers_count?: string }>(`${BLOCKSCOUT}/tokens/${t.address_hash}/counters`).catch(() => null);
+    if (counters?.transfers_count) sentiment.transfers_total = num(counters.transfers_count);
+    return { entity: t.symbol.toLowerCase(), score: { value: h.value, label, asOf }, sentiment, events };
+  }
+}
