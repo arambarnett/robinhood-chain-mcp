@@ -38,8 +38,12 @@ node dist/index.js
 MCP_TRANSPORT=http PORT=8080 node dist/index.js
 ```
 
-Then ask your agent things like *"what's hot on Robinhood Chain right now"* or
-*"who are the top holders of tokenized TSLA"*.
+Then ask your agent things like *"what's hot on Robinhood Chain right now"*,
+*"who are the top holders of tokenized TSLA"*, or *"map the whole ecosystem"* —
+the full-chain index (every ERC-20, risk-flagged and scored) is also served as
+a plain JSON API with a visual map at
+[labs.arambarnett.com/demo/robinhood](https://labs.arambarnett.com/demo/robinhood)
+(`/api/rhc-ecosystem`).
 
 Running it next to Robinhood's official Trading MCP closes the loop —
 intelligence from the chain, execution on the brokerage:
@@ -59,7 +63,7 @@ intelligence from the chain, execution on the brokerage:
 |---|---|---|
 | `lookup_entity` | who/what is X? | `"NVDA"` → official tokenized equity, contract, price, holders, its Chainlink feed |
 | `entity_connections` | what is X connected to? | token → chain, feed, underlying equity, top holders; wallet → holdings |
-| `related_markets` | what moves with X? | `"top"` → the heat board; a token → its feed + category peers |
+| `related_markets` | what moves with X? | `"top"` → the heat board; `"ecosystem"` (or `"ecosystem:community"`) → the full-chain index; a token → its feed + category peers |
 | `entity_signals` | is anything happening? | heat 0–100 with components + `premium_bps` vs the Chainlink feed |
 
 ## Receipts (live values, 2026-07-10)

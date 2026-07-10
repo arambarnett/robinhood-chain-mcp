@@ -45,6 +45,8 @@ const RPC = 'https://rpc.mainnet.chain.robinhood.com';
 const BLOCKSCOUT = 'https://robinhoodchain.blockscout.com/api/v2';
 const CHAIN_ID = 4663;
 const CACHE_TTL_MS = 60_000;
+const FULL_INDEX_TTL_MS = 600_000; // the deep crawl refreshes every 10 min
+const FULL_INDEX_MAX_PAGES = 20; // 50 tokens/page — the whole chain, not a leaderboard
 const CHAIN_SLUG = 'robinhood-chain';
 
 /**
@@ -176,6 +178,42 @@ export class RobinhoodChainAdapter implements GraphAdapter {
   readonly name = 'robinhood-chain';
   private universe: Universe | null = null;
   private loading: Promise<Universe> | null = null;
+  private fullIndex: { tokens: BsToken[]; fetchedAt: number } | null = null;
+  private fullLoading: Promise<{ tokens: BsToken[]; fetchedAt: number }> | null = null;
+
+  /**
+   * The ecosystem tier: every ERC-20 the explorer knows (up to
+   * FULL_INDEX_MAX_PAGES), refreshed on its own slower clock. The hot
+   * universe stays 60s-fresh for lookups; the map wants breadth over speed.
+   */
+  private async getFullIndex(): Promise<{ tokens: BsToken[]; fetchedAt: number }> {
+    if (this.fullIndex && Date.now() - this.fullIndex.fetchedAt < FULL_INDEX_TTL_MS) {
+      return this.fullIndex;
+    }
+    if (!this.fullLoading) {
+      this.fullLoading = (async () => {
+        const tokens: BsToken[] = [];
+        let params: Record<string, unknown> | undefined;
+        for (let page = 0; page < FULL_INDEX_MAX_PAGES; page++) {
+          const qs = params
+            ? '?' + new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)]))
+            : '';
+          let data: { items: BsToken[]; next_page_params?: Record<string, unknown> };
+          try {
+            data = await getJson(`${BLOCKSCOUT}/tokens${qs}`);
+          } catch {
+            break; // partial crawl beats no crawl; freshness fields tell the truth
+          }
+          tokens.push(...data.items.filter((t) => t.type === 'ERC-20' && t.symbol));
+          params = data.next_page_params;
+          if (!params) break;
+        }
+        return { tokens, fetchedAt: Date.now() };
+      })().finally(() => (this.fullLoading = null));
+    }
+    this.fullIndex = await this.fullLoading;
+    return this.fullIndex;
+  }
 
   private async getUniverse(): Promise<Universe> {
     if (this.universe && Date.now() - this.universe.fetchedAt < CACHE_TTL_MS) {
@@ -305,10 +343,55 @@ export class RobinhoodChainAdapter implements GraphAdapter {
     };
   }
 
+  /** RAS §5: contract-creation metadata for a token — creator, tx, age. */
+  private async fetchLaunch(tokenAddr: string): Promise<{ creator?: string; tx?: string; at?: string } | null> {
+    const info = await getJson<{ is_contract?: boolean; creator_address_hash?: string; creation_transaction_hash?: string }>(
+      `${BLOCKSCOUT}/addresses/${tokenAddr}`,
+    ).catch(() => null);
+    if (!info?.creator_address_hash) return null;
+    const launch: { creator?: string; tx?: string; at?: string } = {
+      creator: info.creator_address_hash,
+      tx: info.creation_transaction_hash,
+    };
+    if (launch.tx) {
+      const tx = await getJson<{ timestamp?: string }>(`${BLOCKSCOUT}/transactions/${launch.tx}`).catch(() => null);
+      if (tx?.timestamp) launch.at = tx.timestamp;
+    }
+    return launch;
+  }
+
+  private async launchRecord(tokenAddr: string, u: Universe): Promise<EntityRecord> {
+    const t = u.byAddress.get(tokenAddr.toLowerCase()) ?? (await this.fetchTokenByAddress(tokenAddr));
+    const launch = await this.fetchLaunch(tokenAddr);
+    if (!launch) throw new NotFoundError(`No creation record for ${tokenAddr} on Robinhood Chain.`);
+    const { asOf, staleSeconds } = this.freshness(u);
+    const attributes: EntityAttribute[] = [
+      { key: 'token', value: tokenAddr.toLowerCase(), source: 'blockscout' },
+      { key: 'creator', value: launch.creator ?? '', source: 'blockscout' },
+    ];
+    if (launch.tx) attributes.push({ key: 'creation_tx', value: launch.tx, source: 'blockscout' });
+    if (launch.at) {
+      attributes.push({ key: 'launched_at', value: launch.at, source: 'blockscout' });
+      attributes.push({ key: 'age_hours', value: String(Math.max(0, Math.round((Date.now() - Date.parse(launch.at)) / 36e5))) });
+    }
+    attributes.push({ key: 'as_of', value: asOf }, { key: 'stale_seconds', value: String(staleSeconds) });
+    return {
+      slug: `launch:${tokenAddr.toLowerCase()}`,
+      displayName: `Launch of ${t?.name ?? tokenAddr}`,
+      entityType: 'launch',
+      category: t ? categoryOf(t) : undefined,
+      bio: `Token-creation event on Robinhood Chain${launch.at ? `, ${launch.at}` : ''}. Creator wallet and creation tx from the public explorer.`,
+      attributes,
+      externalIds: launch.tx ? { creation_tx: `https://robinhoodchain.blockscout.com/tx/${launch.tx}` } : undefined,
+    };
+  }
+
   async lookupEntity(query: string): Promise<EntityRecord> {
     const u = await this.getUniverse();
     const q = query.trim();
     if (/^(chain|robinhood|robinhood[- ]chain|4663)$/i.test(q)) return this.chainRecord(u);
+    const launchMatch = q.match(/^launch:(0x[0-9a-fA-F]{40})$/i);
+    if (launchMatch) return this.launchRecord(launchMatch[1], u);
     if (/^0x[0-9a-fA-F]{40}$/.test(q)) {
       const token = u.byAddress.get(q.toLowerCase()) ?? (await this.fetchTokenByAddress(q));
       if (token) return this.tokenRecord(token, u);
@@ -399,6 +482,14 @@ export class RobinhoodChainAdapter implements GraphAdapter {
       nodes.push({ slug: `equity:${t.symbol.toLowerCase()}`, displayName: `${t.symbol} (underlying listed equity)`, entityType: 'equity' });
       edges.push({ source: tslug, target: `equity:${t.symbol.toLowerCase()}`, relationshipType: 'tracks', note: 'total-return multiplier per Robinhood docs' });
     }
+    const launch = await this.fetchLaunch(t.address_hash);
+    if (launch?.creator) {
+      const c = launch.creator;
+      nodes.push({ slug: `launch:${t.address_hash.toLowerCase()}`, displayName: `Launch${launch.at ? ` (${launch.at.slice(0, 10)})` : ''}`, entityType: 'launch' });
+      edges.push({ source: `launch:${t.address_hash.toLowerCase()}`, target: tslug, relationshipType: 'launched', note: launch.tx });
+      nodes.push({ slug: c.toLowerCase(), displayName: `Deployer ${c.slice(0, 6)}…${c.slice(-4)}`, entityType: 'wallet' });
+      edges.push({ source: tslug, target: c.toLowerCase(), relationshipType: 'created_by', confidence: 1 });
+    }
     const holders = await getJson<{ items: Array<{ address: { hash: string }; value: string }> }>(
       `${BLOCKSCOUT}/tokens/${t.address_hash}/holders`,
     ).catch(() => ({ items: [] }));
@@ -415,20 +506,32 @@ export class RobinhoodChainAdapter implements GraphAdapter {
     const limit = opts?.limit ?? 10;
     const { asOf, staleSeconds } = this.freshness(u);
 
-    if (slug === 'top' || slug === 'trending' || slug === CHAIN_SLUG) {
-      return [...u.tokens]
+    // "ecosystem" (optionally "ecosystem:<category>") walks the FULL chain
+    // index — every ERC-20 the explorer knows, not just the hot universe.
+    const eco = slug.match(/^ecosystem(?::(\w+))?$/);
+    if (slug === 'top' || slug === 'trending' || slug === CHAIN_SLUG || eco) {
+      let pool = u.tokens;
+      let ecoAsOf = asOf;
+      let ecoStale = staleSeconds;
+      if (eco) {
+        const full = await this.getFullIndex();
+        pool = eco[1] ? full.tokens.filter((t) => categoryOf(t) === eco[1]) : full.tokens;
+        ecoAsOf = new Date(full.fetchedAt).toISOString();
+        ecoStale = Math.round((Date.now() - full.fetchedAt) / 1000);
+      }
+      return [...pool]
         .map((t) => ({ t, h: this.heat(t) }))
         .sort((a, b) => b.h.value - a.h.value)
         .slice(0, limit)
         .map(({ t, h }) => ({
-          id: t.symbol.toLowerCase(),
+          id: this.slugOf(t, u),
           title: t.name,
           kind: 'token',
           venue: 'Robinhood Chain',
           exposureType: categoryOf(t),
           strength: h.value / 100,
           reasons: [`heat ${h.value}/100`, `holders ${num(t.holders_count)}`, `24h vol $${Math.round(num(t.volume_24h)).toLocaleString('en-US')}`],
-          data: { priceUsd: num(t.exchange_rate), heat: h.value, components: h.components, asOf, staleSeconds },
+          data: { address: t.address_hash, priceUsd: num(t.exchange_rate), heat: h.value, components: h.components, asOf: ecoAsOf, staleSeconds: ecoStale },
         }));
     }
 
@@ -518,6 +621,26 @@ export class RobinhoodChainAdapter implements GraphAdapter {
     }
     const counters = await getJson<{ transfers_count?: string }>(`${BLOCKSCOUT}/tokens/${t.address_hash}/counters`).catch(() => null);
     if (counters?.transfers_count) sentiment.transfers_total = num(counters.transfers_count);
-    return { entity: t.symbol.toLowerCase(), score: { value: h.value, label, asOf }, sentiment, events };
+
+    // Risk picture — disclosed heuristics, computable by anyone from public data.
+    const riskFlags: string[] = [];
+    if (!feedAddr) riskFlags.push('no_oracle');
+    if (!num(t.exchange_rate)) riskFlags.push('unpriced');
+    const mcap = num(t.circulating_market_cap);
+    if (mcap > 0 && mcap < 10_000) riskFlags.push('micro_cap');
+    if (num(t.holders_count) < 25) riskFlags.push('few_holders');
+    const launch = await this.fetchLaunch(t.address_hash);
+    if (launch?.at) {
+      const ageHours = Math.max(0, Math.round((Date.now() - Date.parse(launch.at)) / 36e5));
+      sentiment.age_hours = ageHours;
+      if (ageHours < 24) riskFlags.push('launched_lt_24h');
+      events.push({ at: launch.at, title: `Token launched onchain by ${launch.creator?.slice(0, 10)}…`, impact: 0.3 });
+    }
+    if (mcap > 0 && num(t.volume_24h) > 0) sentiment.turnover_24h = +(num(t.volume_24h) / mcap).toFixed(3);
+    sentiment.risk_flag_count = riskFlags.length;
+    if (riskFlags.length) {
+      events.push({ at: asOf, title: `Risk flags: ${riskFlags.join(', ')}`, impact: Math.min(1, riskFlags.length / 5) });
+    }
+    return { entity: this.slugOf(t, u), score: { value: h.value, label, asOf }, sentiment, events };
   }
 }
