@@ -5,8 +5,12 @@ can query against live [Robinhood Chain](https://docs.robinhood.com/chain) (chai
 data: tokens, wallets, Chainlink feeds, heat scores — and the one signal nobody else
 surfaces: **live tracking error on tokenized equities**.
 
-Robinhood Chain markets itself as agent-native. Nine days after mainnet, its ecosystem
-had zero agent tooling. This is that tooling.
+Robinhood's official [Trading MCP](https://robinhood.com/us/en/agentic-trading/)
+(`agent.robinhood.com/mcp/trading`) gives agents **hands** — portfolio reads and order
+placement on the brokerage. This server gives them **eyes on the chain itself**: what's
+hot on the L2, who holds it, and whether a tokenized stock is trading rich to its
+Chainlink feed. Different layer, same agent config — the eyes find the premium, the
+hands place the order, the human approves.
 
 ```
 you  → "is NVDA on Robinhood Chain trading rich to the real stock?"
@@ -36,6 +40,18 @@ MCP_TRANSPORT=http PORT=8080 node dist/index.js
 
 Then ask your agent things like *"what's hot on Robinhood Chain right now"* or
 *"who are the top holders of tokenized TSLA"*.
+
+Running it next to Robinhood's official Trading MCP closes the loop —
+intelligence from the chain, execution on the brokerage:
+
+```json
+{
+  "mcpServers": {
+    "robinhood-chain": { "command": "node", "args": ["/path/to/robinhood-chain-mcp/dist/index.js"] },
+    "robinhood-trading": { "url": "https://agent.robinhood.com/mcp/trading" }
+  }
+}
+```
 
 ## The four tools
 
