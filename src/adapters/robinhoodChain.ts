@@ -128,6 +128,11 @@ interface Universe {
   fetchedAt: number;
 }
 
+interface BsHolder {
+  address: { hash: string; is_contract?: boolean; name?: string | null };
+  value: string;
+}
+
 function categoryOf(t: BsToken): string {
   if (/Robinhood Token/i.test(t.name)) return 'tokenized_equity';
   if (STABLES.has(t.symbol.toUpperCase())) return 'stablecoin';
@@ -262,6 +267,35 @@ export class RobinhoodChainAdapter implements GraphAdapter {
     return getJson<BsToken>(`${BLOCKSCOUT}/tokens/${addr}`)
       .then((t) => (t && t.symbol ? t : null))
       .catch(() => null);
+  }
+
+  private async fetchContractVerification(addr: string): Promise<boolean | null> {
+    const contract = await getJson<{ is_verified?: boolean; is_fully_verified?: boolean; source_code?: string | null }>(
+      `${BLOCKSCOUT}/smart-contracts/${addr}`,
+    ).catch(() => null);
+    if (!contract) return null;
+    return Boolean(contract.is_verified || contract.is_fully_verified || contract.source_code);
+  }
+
+  private async fetchHolderConcentration(
+    addr: string,
+    totalSupply: number,
+  ): Promise<{ top10Pct?: number; top10EoaPct?: number; top10ContractPct?: number } | null> {
+    if (!totalSupply) return null;
+    const holders = await getJson<{ items: BsHolder[] }>(`${BLOCKSCOUT}/tokens/${addr}/holders`).catch(() => null);
+    if (!holders?.items.length) return null;
+
+    const top10 = holders.items.slice(0, 10);
+    const pct = (sum: number) => +((sum / totalSupply) * 100).toFixed(2);
+    const sumAll = top10.reduce((acc, h) => acc + num(h.value), 0);
+    const sumEoa = top10.reduce((acc, h) => acc + (h.address.is_contract ? 0 : num(h.value)), 0);
+    const sumContract = top10.reduce((acc, h) => acc + (h.address.is_contract ? num(h.value) : 0), 0);
+
+    return {
+      top10Pct: pct(sumAll),
+      top10EoaPct: pct(sumEoa),
+      top10ContractPct: pct(sumContract),
+    };
   }
 
   /** RAS §2: ticker slug only when this token owns the ticker in the universe; otherwise the address. */
@@ -490,7 +524,7 @@ export class RobinhoodChainAdapter implements GraphAdapter {
       nodes.push({ slug: c.toLowerCase(), displayName: `Deployer ${c.slice(0, 6)}…${c.slice(-4)}`, entityType: 'wallet' });
       edges.push({ source: tslug, target: c.toLowerCase(), relationshipType: 'created_by', confidence: 1 });
     }
-    const holders = await getJson<{ items: Array<{ address: { hash: string }; value: string }> }>(
+    const holders = await getJson<{ items: BsHolder[] }>(
       `${BLOCKSCOUT}/tokens/${t.address_hash}/holders`,
     ).catch(() => ({ items: [] }));
     for (const h of holders.items.slice(0, Math.max(0, limit - nodes.length))) {
@@ -629,6 +663,27 @@ export class RobinhoodChainAdapter implements GraphAdapter {
     const mcap = num(t.circulating_market_cap);
     if (mcap > 0 && mcap < 10_000) riskFlags.push('micro_cap');
     if (num(t.holders_count) < 25) riskFlags.push('few_holders');
+
+    const [contractVerified, concentration] = await Promise.all([
+      this.fetchContractVerification(t.address_hash),
+      this.fetchHolderConcentration(t.address_hash, num(t.total_supply)),
+    ]);
+    if (contractVerified !== null) {
+      sentiment.contract_verified = contractVerified ? 1 : 0;
+      if (!contractVerified && categoryOf(t) === 'community') riskFlags.push('unverified_contract');
+    }
+    if (concentration) {
+      if (concentration.top10Pct !== undefined) sentiment.top10_holder_pct = concentration.top10Pct;
+      if (concentration.top10EoaPct !== undefined) sentiment.top10_eoa_holder_pct = concentration.top10EoaPct;
+      if (concentration.top10ContractPct !== undefined) sentiment.top10_contract_holder_pct = concentration.top10ContractPct;
+      if ((concentration.top10EoaPct ?? 0) >= 60) riskFlags.push('top10_eoa_concentration_high');
+      events.push({
+        at: asOf,
+        title: `Top-holder concentration: top10 ${concentration.top10Pct ?? 0}%${concentration.top10EoaPct !== undefined ? `, EOA top10 ${concentration.top10EoaPct}%` : ''}`,
+        impact: Math.min(1, (concentration.top10EoaPct ?? concentration.top10Pct ?? 0) / 100),
+      });
+    }
+
     const launch = await this.fetchLaunch(t.address_hash);
     if (launch?.at) {
       const ageHours = Math.max(0, Math.round((Date.now() - Date.parse(launch.at)) / 36e5));
