@@ -24,6 +24,8 @@ only. No signing, no positions, no money.
 
 ## Running in 5 minutes
 
+**Browser demo (no install):** [https://labs.arambarnett.com/demo/robinhood](https://labs.arambarnett.com/demo/robinhood)
+
 ```bash
 git clone https://github.com/arambarnett/robinhood-chain-mcp
 cd robinhood-chain-mcp && npm install && npm run build
@@ -66,7 +68,9 @@ intelligence from the chain, execution on the brokerage:
 | `related_markets` | what moves with X? | `"top"` → the heat board; `"ecosystem"` (or `"ecosystem:community"`) → the full-chain index; a token → its feed + category peers |
 | `entity_signals` | is anything happening? | heat 0–100 with components + `premium_bps` vs the Chainlink feed |
 
-## Receipts (live values, 2026-07-10)
+## Receipts as of 2026-07-10
+
+> **Receipts as of 2026-07-10** — snapshot numbers, not a live dashboard. Live counts may be higher; see the [Labs demo /api](https://labs.arambarnett.com/demo/robinhood) (`/api/rhc-ecosystem`).
 
 - **Heat board**: USDG 96/100 · Ethena USDe 90 · WETH 81 · Cash Cat (yes, a memecoin) 80
 - **Tracking error**: NVDA token +0 bps vs its onchain Chainlink feed — arbitrage-tight 9 days after launch
